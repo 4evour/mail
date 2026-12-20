@@ -1,0 +1,47 @@
+name: Probe 738
+on:
+  push:
+    branches: [tmp/probe-738]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Fetch the build
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory builds | Out-Null
+          # The x64 zip of the build under test, from the run that built it.
+          $list = gh api "repos/flectar/mail/actions/runs/50630750002/artifacts?per_page=100" | ConvertFrom-Json
+          $id = ($list.artifacts | Where-Object name -eq 'flectar-mail-windows-x64' | Select-Object -First 1).id
+          "artifact $id"
+          curl.exe -fsSL -H "Authorization: Bearer $env:GH_TOKEN" -o "builds/artifact.zip" "https://api.github.com/repos/flectar/mail/actions/artifacts/$id/zip"
+          Expand-Archive "builds/artifact.zip" "builds/artifact"
+          $inner = Get-ChildItem "builds/artifact" -Recurse -Filter flectar-mail-windows-x64.zip | Select-Object -First 1
+          Expand-Archive $inner.FullName "builds/app"
+          Get-ChildItem builds/app -Recurse -Filter flectar-mail.exe | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }
+      - name: Probe
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem "builds/app" -Recurse -Filter flectar-mail.exe | Select-Object -First 1).FullName
+          python probe738.py out $exe
+          "exit code $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: probe-738
+          path: out

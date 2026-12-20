@@ -1,0 +1,76 @@
+name: Probe 954
+on:
+  push:
+    branches: [tmp/probe-954-test]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Fetch the build
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory builds | Out-Null
+          # The x64 zip of the build under test, from the run that built it.
+          $list = gh api "repos/flectar/mail/actions/runs/50630750002/artifacts?per_page=100" | ConvertFrom-Json
+          $id = ($list.artifacts | Where-Object name -eq 'flectar-mail-windows-x64' | Select-Object -First 1).id
+          "artifact $id"
+          curl.exe -fsSL -H "Authorization: Bearer $env:GH_TOKEN" -o "builds/artifact.zip" "https://api.github.com/repos/flectar/mail/actions/artifacts/$id/zip"
+          Expand-Archive "builds/artifact.zip" "builds/artifact"
+          $inner = Get-ChildItem "builds/artifact" -Recurse -Filter flectar-mail-windows-x64.zip | Select-Object -First 1
+          Expand-Archive $inner.FullName "builds/app"
+          Get-ChildItem builds/app -Recurse -Filter flectar-mail.exe | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }
+      # The build under test has switches that make it behave as the final patch does:
+      # no release of the kept device at the end of the event loop, and a wait for the
+      # last frame after a hide.
+      - name: Clean exit test with the tray return
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FLECTAR_PROBE_RELEASE: "0"
+          FLECTAR_PROBE_POLL: wait
+        run: |
+          $exe = (Get-ChildItem "builds/app" -Recurse -Filter flectar-mail.exe | Select-Object -First 1).FullName
+          foreach ($i in 1..4) {
+            python test-clean-exit.py $exe --gpu
+            "gpu run $i exit code $LASTEXITCODE"
+          }
+          python test-clean-exit.py $exe
+          "dxgi exit code $LASTEXITCODE"
+          python test-clean-exit.py $exe --gdi
+          "gdi exit code $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
+      - name: The same with the build's own defaults
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem "builds/app" -Recurse -Filter flectar-mail.exe | Select-Object -First 1).FullName
+          foreach ($i in 1..2) {
+            python test-clean-exit.py $exe --gpu
+            "gpu run $i exit code $LASTEXITCODE"
+          }
+          $global:LASTEXITCODE = 0
+      # Without a kept device a return looks for a new one: the test must still pass, as
+      # it must on a build without the patch.
+      - name: The same without a kept device
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FLECTAR_PROBE_KEEP: none
+        run: |
+          $exe = (Get-ChildItem "builds/app" -Recurse -Filter flectar-mail.exe | Select-Object -First 1).FullName
+          python test-clean-exit.py $exe --gpu
+          "gpu run exit code $LASTEXITCODE"
+          $global:LASTEXITCODE = 0

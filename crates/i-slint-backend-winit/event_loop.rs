@@ -370,9 +370,10 @@ impl EventLoopState {
             }
             _ => {
                 use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
-                winit_loop
-                    .run_app_on_demand(&mut self)
-                    .map_err(|e| format!("Error running winit event loop: {e}"))?;
+                let result = winit_loop.run_app_on_demand(&mut self);
+                #[cfg(feature = "renderer-femtovg-wgpu")]
+                crate::renderer::femtovg::release_kept_devices();
+                result.map_err(|e| format!("Error running winit event loop: {e}"))?;
 
                 // Keep the EventLoop instance alive and re-use it in future invocations of run_event_loop().
                 // Winit does not support creating multiple instances of the event loop.
@@ -423,6 +424,8 @@ impl EventLoopState {
         }
         if matches!(result, winit::platform::pump_events::PumpStatus::Exit(_)) {
             self.pump_run_active = false;
+            #[cfg(feature = "renderer-femtovg-wgpu")]
+            crate::renderer::femtovg::release_kept_devices();
         }
 
         // Keep the EventLoop instance alive and re-use it in future invocations of run_event_loop().

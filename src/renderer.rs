@@ -624,8 +624,8 @@ impl GpuEmailRenderer {
         // A document replacement is not a graphics-device teardown. Keep the
         // Vello pipeline and its shared Slint WGPU device alive across message
         // switches; rebuilding it for every click can fail under transient
-        // driver pressure. RenderingTeardown and an actual device mismatch
-        // still call `teardown_gpu()` explicitly.
+        // driver pressure. A hidden window keeps its device too, so only a
+        // device mismatch and a failed pipeline call `teardown_gpu()`.
         self.active_document.store(usize::MAX, Ordering::Release);
         self.email = None;
         self.resource_priorities
@@ -703,8 +703,8 @@ impl GpuEmailRenderer {
     }
 
     /// Drop resources tied to Slint's WGPU device. The next frame will build
-    /// the small Vello pipeline again against the new device after a suspend,
-    /// display change, or Android surface recreation. Renderers that share the
+    /// the small Vello pipeline again against the device it is given, which is
+    /// another one once the window's own was lost. Renderers that share the
     /// backend drop their tiles before they paint again.
     #[cfg(feature = "gpu-renderer")]
     pub fn teardown_gpu(&mut self) {

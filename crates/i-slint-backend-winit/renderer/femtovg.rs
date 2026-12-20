@@ -215,6 +215,62 @@ fn wgpu_backends_to_avoid() -> i_slint_core::graphics::wgpu_30::wgpu::Backends {
 pub struct WGPUFemtoVGRenderer {
     renderer: FemtoVGRenderer<i_slint_renderer_femtovg::wgpu::WGPUBackend>,
     requested_graphics_api: Option<RequestedGraphicsAPI>,
+    /// What the window last drew with, for its next native window.
+    kept_device: std::cell::RefCell<Option<KeptDevice>>,
+}
+
+/// A window whose native window is destroyed while it is hidden gives up its surface and
+/// everything drawn for it, and is shown again in a new native window. It keeps its device
+/// for that one. Looking for an adapter and creating a device call the graphics driver the
+/// most of all that a window needs, and an application that draws with the device, through
+/// the rendering notifier, would have to build its own pipelines again as well.
+#[cfg(feature = "renderer-femtovg-wgpu")]
+#[derive(Clone)]
+struct KeptDevice {
+    instance: i_slint_core::graphics::wgpu_30::wgpu::Instance,
+    adapter: i_slint_core::graphics::wgpu_30::wgpu::Adapter,
+    device: i_slint_core::graphics::wgpu_30::wgpu::Device,
+    queue: i_slint_core::graphics::wgpu_30::wgpu::Queue,
+    /// Set by the device when it is lost. Nothing can be drawn with it then.
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "renderer-femtovg-wgpu")]
+impl KeptDevice {
+    fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `init`, asked to draw with this device, gave the window a surface to draw on.
+    ///
+    /// A device that was lost while nothing was drawn says so at its first call, and wgpu
+    /// passes that on to nobody but the callback that sets `lost`. Any other error of the
+    /// device would end the application, as nothing in the renderer catches it. It is caught
+    /// here instead: a kept device that is of no use gives way to a new one.
+    fn serves(
+        &self,
+        init: impl FnOnce(Option<RequestedGraphicsAPI>) -> Result<(), PlatformError>,
+    ) -> bool {
+        use i_slint_core::graphics::wgpu_30::{
+            api::WGPUConfiguration, poll_once, wgpu::ErrorFilter,
+        };
+        if self.is_lost() {
+            return false;
+        }
+        let validation = self.device.push_error_scope(ErrorFilter::Validation);
+        let internal = self.device.push_error_scope(ErrorFilter::Internal);
+        let out_of_memory = self.device.push_error_scope(ErrorFilter::OutOfMemory);
+        let initialized = init(Some(RequestedGraphicsAPI::WGPU30(WGPUConfiguration::Manual {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        })));
+        // Scopes end in the reverse of the order they began in.
+        let caught = [out_of_memory, internal, validation]
+            .map(|scope| !matches!(poll_once(scope.pop()), Some(None)));
+        initialized.is_ok() && !caught.contains(&true) && !self.is_lost()
+    }
 }
 
 #[cfg(feature = "renderer-femtovg-wgpu")]
@@ -232,7 +288,50 @@ impl WGPUFemtoVGRenderer {
             renderer: FemtoVGRenderer::<i_slint_renderer_femtovg::wgpu::WGPUBackend>::new_suspended(
             ),
             requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
+            kept_device: Default::default(),
         }))
+    }
+
+    /// Keeps what the window draws with for its next native window. A device that the
+    /// application brought is the application's to keep, and on the web the device is set
+    /// up only after the window was resumed.
+    fn keep_device(
+        &self,
+        instance: &i_slint_core::graphics::wgpu_30::wgpu::Instance,
+        adapter: &i_slint_core::graphics::wgpu_30::wgpu::Adapter,
+        device: &i_slint_core::graphics::wgpu_30::wgpu::Device,
+        queue: &i_slint_core::graphics::wgpu_30::wgpu::Queue,
+    ) {
+        if cfg!(target_arch = "wasm32")
+            || matches!(
+                self.requested_graphics_api,
+                Some(RequestedGraphicsAPI::WGPU30(
+                    i_slint_core::graphics::wgpu_30::api::WGPUConfiguration::Manual { .. }
+                ))
+            )
+        {
+            return;
+        }
+        // PROBE ONLY: give the device up at each hide, as before.
+        if std::env::var_os("FLECTAR_PROBE_KEEP").is_some_and(|keep| keep == "none") {
+            return;
+        }
+        let mut kept_device = self.kept_device.borrow_mut();
+        if kept_device.as_ref().is_some_and(|kept| kept.device == *device) {
+            return;
+        }
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let lost = lost.clone();
+            move |_, _| lost.store(true, std::sync::atomic::Ordering::Relaxed)
+        });
+        *kept_device = Some(KeptDevice {
+            instance: instance.clone(),
+            adapter: adapter.clone(),
+            device: device.clone(),
+            queue: queue.clone(),
+            lost,
+        });
     }
 }
 
@@ -281,11 +380,6 @@ impl WinitCompatibleRenderer for WGPUFemtoVGRenderer {
             },
         )?);
 
-        let requested_graphics_api = self.requested_graphics_api.clone();
-        let window_handle = Box::new(winit_window.clone())
-            as Box<dyn i_slint_core::graphics::wgpu_30::wgpu::DisplayAndWindowHandle>;
-        let winit_window_for_size = winit_window.clone();
-
         let context = {
             let window_adapter = window_adapter_weak.upgrade().ok_or_else(|| {
                 PlatformError::from("Cannot initialize wgpu: window adapter is destroyed")
@@ -294,27 +388,44 @@ impl WinitCompatibleRenderer for WGPUFemtoVGRenderer {
             i_slint_core::window::WindowInner::from_pub(window_adapter.window()).context().clone()
         };
 
-        i_slint_core::graphics::wgpu_30::init_instance_adapter_device_queue_surface_then(
-            &context,
-            window_handle,
-            requested_graphics_api,
-            wgpu_backends_to_avoid(),
-            move |instance, adapter, device, queue, surface| {
-                finalize_wgpu_init(
-                    &window_adapter_weak,
-                    &winit_window_for_size,
-                    instance,
-                    adapter,
-                    device,
-                    queue,
-                    surface,
-                    transparent,
-                )?;
-                #[cfg(target_arch = "wasm32")]
-                i_slint_core::debug_log!("Slint: Using FemtoVG WGPU renderer");
-                Ok(())
-            },
-        )?;
+        let init = |requested_graphics_api: Option<RequestedGraphicsAPI>| {
+            let window_handle = Box::new(winit_window.clone())
+                as Box<dyn i_slint_core::graphics::wgpu_30::wgpu::DisplayAndWindowHandle>;
+            let window_adapter_weak = window_adapter_weak.clone();
+            let winit_window_for_size = winit_window.clone();
+            i_slint_core::graphics::wgpu_30::init_instance_adapter_device_queue_surface_then(
+                &context,
+                window_handle,
+                requested_graphics_api,
+                wgpu_backends_to_avoid(),
+                move |instance, adapter, device, queue, surface| {
+                    finalize_wgpu_init(
+                        &window_adapter_weak,
+                        &winit_window_for_size,
+                        instance,
+                        adapter,
+                        device,
+                        queue,
+                        surface,
+                        transparent,
+                    )?;
+                    #[cfg(target_arch = "wasm32")]
+                    i_slint_core::debug_log!("Slint: Using FemtoVG WGPU renderer");
+                    Ok(())
+                },
+            )
+        };
+
+        // A window that was hidden draws with the device it kept. One that is of no use any
+        // more, or that cannot present to the new window, gives way to a new device, found
+        // as the first one was.
+        let kept = self.kept_device.borrow().clone();
+        if !kept.is_some_and(|kept| kept.serves(&init)) {
+            if self.kept_device.take().is_some() {
+                self.renderer.clear_graphics_context()?;
+            }
+            init(self.requested_graphics_api.clone())?;
+        }
 
         self.renderer.set_pre_present_callback(Some(Box::new({
             let winit_window = winit_window.clone();
@@ -343,6 +454,13 @@ fn finalize_wgpu_init(
     let this = (window_adapter.renderer() as &dyn std::any::Any)
         .downcast_ref::<WGPUFemtoVGRenderer>()
         .unwrap();
+
+    // An adapter found for this window can present to it. One kept from the window before
+    // is asked.
+    if !adapter.is_surface_supported(&surface) {
+        return Err(PlatformError::from("WGPU: The adapter cannot present to the window"));
+    }
+    this.keep_device(&instance, &adapter, &device, &queue);
 
     use crate::winit_compat::WindowSurfaceSizeExt;
     let slint_size =
